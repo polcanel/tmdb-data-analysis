@@ -33,3 +33,5 @@ Thumbs.db
 spark-warehouse/
 metastore_db/
 derby.log
+
+reports/
