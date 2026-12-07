@@ -5,7 +5,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 from dotenv import load_dotenv
-from pymongo import MongoClient
+from pyspark.sql import functions as F
+from src.analysis.spark_common import read_movies
 from pymongo.errors import PyMongoError
 
 
@@ -26,384 +27,83 @@ COLLECTION_NAME = "movies_clean"
 
 
 def get_collection():
-    """Connect to MongoDB and return the client and movies collection."""
-    client = MongoClient(
-        MONGO_URI,
-        serverSelectionTimeoutMS=5000
-    )
-
-    try:
-        # MongoClient connects lazily; ping checks that MongoDB is reachable.
-        client.admin.command("ping")
-    except PyMongoError as exc:
-        client.close()
-        raise ConnectionError(
-            "Could not connect to MongoDB. Check that the MongoDB container "
-            "is running and that MONGO_URI in .env is correct."
-        ) from exc
-
-    db = client[DATABASE_NAME]
-    return client, db[COLLECTION_NAME]
+    return read_movies(MONGO_URI, DATABASE_NAME, COLLECTION_NAME)
 
 
 def get_general_statistics(collection):
-    """Calculate general statistics about movie co-productions."""
-
-    total_movies = collection.count_documents({})
-    coproductions = collection.count_documents({
-        "is_coproduction": True
-    })
-    national_movies = collection.count_documents({
-        "is_coproduction": False
-    })
-    unknown = collection.count_documents({
-        "is_coproduction": None
-    })
-
-    known_movies = coproductions + national_movies
-
-    coproduction_share = (
-        coproductions / known_movies * 100
-        if known_movies else 0
-    )
-
-    return {
-        "total_movies": total_movies,
-        "coproductions": coproductions,
-        "national_movies": national_movies,
-        "unknown": unknown,
-        "coproduction_share_percent": round(
-            coproduction_share, 2
-        )
-    }
+    row = collection.agg(
+        F.count('*').alias('total_movies'),
+        F.count(F.when(F.col('is_coproduction') == True, 1)).alias('coproductions'),
+        F.count(F.when(F.col('is_coproduction') == False, 1)).alias('national_movies'),
+        F.count(F.when(F.col('is_coproduction').isNull(), 1)).alias('unknown')
+    ).first().asDict()
+    known = row['coproductions'] + row['national_movies']
+    row['coproduction_share_percent'] = round(row['coproductions'] / known * 100, 2) if known else 0
+    return row
 
 
 def get_yearly_statistics(collection):
-    """Calculate annual co-production statistics."""
+    grouped = collection.groupBy('release_year').agg(
+        F.count('*').alias('total_movies'),
+        F.count(F.when(F.col('is_coproduction') == True, 1)).alias('coproductions'),
+        F.count(F.when(F.col('is_coproduction') == False, 1)).alias('national_movies'),
+        F.count(F.when(F.col('is_coproduction').isNull(), 1)).alias('unknown'))
+    known = F.col('coproductions') + F.col('national_movies')
+    return (grouped.filter(F.col('release_year').isNotNull())
+            .withColumnRenamed('release_year', 'year')
+            .withColumn('coproduction_share', F.round(F.when(known > 0,
+                        F.col('coproductions') / known * 100).otherwise(0), 2))
+            .orderBy('year').toPandas())
 
-    pipeline = [
-        {
-            "$group": {
-                "_id": "$release_year",
-                "total_movies": {"$sum": 1},
-                "coproductions": {
-                    "$sum": {
-                        "$cond": [
-                            {"$eq": ["$is_coproduction", True]},
-                            1,
-                            0
-                        ]
-                    }
-                },
-                "national_movies": {
-                    "$sum": {
-                        "$cond": [
-                            {"$eq": ["$is_coproduction", False]},
-                            1,
-                            0
-                        ]
-                    }
-                },
-                "unknown": {
-                    "$sum": {
-                        "$cond": [
-                            {"$eq": ["$is_coproduction", None]},
-                            1,
-                            0
-                        ]
-                    }
-                }
-            }
-        },
-        {
-            "$project": {
-                "_id": 0,
-                "year": "$_id",
-                "total_movies": 1,
-                "coproductions": 1,
-                "national_movies": 1,
-                "unknown": 1,
-                "coproduction_share": {
-                    "$cond": [
-                        {
-                            "$gt": [
-                                {
-                                    "$add": [
-                                        "$coproductions",
-                                        "$national_movies"
-                                    ]
-                                },
-                                0
-                            ]
-                        },
-                        {
-                            "$multiply": [
-                                {
-                                    "$divide": [
-                                        "$coproductions",
-                                        {
-                                            "$add": [
-                                                "$coproductions",
-                                                "$national_movies"
-                                            ]
-                                        }
-                                    ]
-                                },
-                                100
-                            ]
-                        },
-                        0
-                    ]
-                }
-            }
-        },
-        {"$sort": {"year": 1}}
-    ]
 
-    results = list(collection.aggregate(pipeline))
 
-    df = pd.DataFrame(results)
-
-    if not df.empty:
-        df["year"] = pd.to_numeric(df["year"], errors="coerce")
-        df = df.dropna(subset=["year"])
-        df["year"] = df["year"].astype(int)
-        df["coproduction_share"] = df[
-            "coproduction_share"
-        ].round(2)
-
-    return df
-
+def _country_pairs(collection):
+    return (collection.filter(F.col('is_coproduction') == True)
+            .withColumn('a', F.explode('production_countries'))
+            .withColumn('b', F.explode('production_countries'))
+            .filter(F.col('a.iso_3166_1') < F.col('b.iso_3166_1'))
+            .select('release_year', F.col('a.iso_3166_1').alias('country_a'),
+                    F.col('a.name').alias('name_a'), F.col('b.iso_3166_1').alias('country_b'),
+                    F.col('b.name').alias('name_b')))
 
 
 def get_top_country_pairs(collection, limit=20):
-    """Find the most frequent international co-production pairs."""
-
-    pipeline = [
-        {
-            "$match": {
-                "is_coproduction": True,
-                "production_countries": {"$type": "array"}
-            }
-        },
-        {
-            "$set": {
-                "countries_a": "$production_countries",
-                "countries_b": "$production_countries"
-            }
-        },
-        {"$unwind": "$countries_a"},
-        {"$unwind": "$countries_b"},
-        {
-            "$match": {
-                "$expr": {
-                    "$lt": [
-                        "$countries_a.iso_3166_1",
-                        "$countries_b.iso_3166_1"
-                    ]
-                }
-            }
-        },
-        {
-            "$group": {
-                "_id": {
-                    "country_a": "$countries_a.iso_3166_1",
-                    "name_a": "$countries_a.name",
-                    "country_b": "$countries_b.iso_3166_1",
-                    "name_b": "$countries_b.name"
-                },
-                "films_count": {"$sum": 1}
-            }
-        },
-        {"$sort": {"films_count": -1}},
-        {"$limit": limit},
-        {
-            "$project": {
-                "_id": 0,
-                "country_a": "$_id.country_a",
-                "name_a": "$_id.name_a",
-                "country_b": "$_id.country_b",
-                "name_b": "$_id.name_b",
-                "films_count": 1
-            }
-        }
-    ]
-
-    results = list(collection.aggregate(pipeline))
-    return pd.DataFrame(results)
+    return (_country_pairs(collection)
+            .groupBy('country_a', 'name_a', 'country_b', 'name_b')
+            .agg(F.count('*').alias('films_count'))
+            .orderBy(F.desc('films_count'), 'country_a', 'country_b')
+            .limit(limit).toPandas())
 
 
 def get_country_pairs_by_decade(collection, limit=10):
-    """Get decade-by-decade statistics for the top country pairs."""
-
-    pipeline = [
-        {
-            "$match": {
-                "is_coproduction": True,
-                "production_countries": {"$type": "array"},
-                "release_year": {"$gte": 1900, "$lte": 2025}
-            }
-        },
-        {
-            "$set": {
-                "countries_a": "$production_countries",
-                "countries_b": "$production_countries"
-            }
-        },
-        {"$unwind": "$countries_a"},
-        {"$unwind": "$countries_b"},
-        {
-            "$match": {
-                "$expr": {
-                    "$lt": [
-                        "$countries_a.iso_3166_1",
-                        "$countries_b.iso_3166_1"
-                    ]
-                }
-            }
-        },
-        {
-            "$group": {
-                "_id": {
-                    "country_a": "$countries_a.iso_3166_1",
-                    "name_a": "$countries_a.name",
-                    "country_b": "$countries_b.iso_3166_1",
-                    "name_b": "$countries_b.name",
-                    "decade": {
-                        "$subtract": [
-                            "$release_year",
-                            {"$mod": ["$release_year", 10]}
-                        ]
-                    }
-                },
-                "films_count": {"$sum": 1}
-            }
-        },
-        {
-            "$sort": {
-                "_id.country_a": 1,
-                "_id.country_b": 1,
-                "_id.decade": 1
-            }
-        },
-        {
-            "$group": {
-                "_id": {
-                    "country_a": "$_id.country_a",
-                    "name_a": "$_id.name_a",
-                    "country_b": "$_id.country_b",
-                    "name_b": "$_id.name_b"
-                },
-                "total_films": {"$sum": "$films_count"},
-                "decades": {
-                    "$push": {
-                        "decade": "$_id.decade",
-                        "films_count": "$films_count"
-                    }
-                }
-            }
-        },
-        {"$sort": {"total_films": -1}},
-        {"$limit": limit}
-    ]
-
-    results = list(collection.aggregate(pipeline))
-
-    rows = []
-
-    for pair in results:
-        for decade_data in pair["decades"]:
-            rows.append({
-                "country_a": pair["_id"]["country_a"],
-                "name_a": pair["_id"]["name_a"],
-                "country_b": pair["_id"]["country_b"],
-                "name_b": pair["_id"]["name_b"],
-                "decade": decade_data["decade"],
-                "films_count": decade_data["films_count"],
-                "pair_total": pair["total_films"]
-            })
-
-    return pd.DataFrame(rows)
+    pairs = _country_pairs(collection.filter(F.col('release_year').between(1900, 2025)))
+    keys = ['country_a', 'name_a', 'country_b', 'name_b']
+    decades = (pairs.withColumn('decade', F.col('release_year') - F.pmod('release_year', F.lit(10)))
+               .groupBy(*keys, 'decade').agg(F.count('*').alias('films_count')))
+    top = (decades.groupBy(*keys).agg(F.sum('films_count').alias('pair_total'))
+           .orderBy(F.desc('pair_total'), 'country_a', 'country_b').limit(limit))
+    # Явное null-safe соединение сохраняет пары с неизвестными названиями стран.
+    a, b = decades.alias('a'), top.alias('b')
+    condition = a[keys[0]].eqNullSafe(b[keys[0]])
+    for key in keys[1:]:
+        condition = condition & a[key].eqNullSafe(b[key])
+    return (a.join(b, condition).select(*[a[k] for k in keys], a['decade'],
+              a['films_count'], b['pair_total'])
+            .orderBy(F.desc('pair_total'), 'country_a', 'country_b', 'decade').toPandas())
 
 
 
 def get_country_count_distribution(collection):
-    """Calculate distribution of co-productions by number of countries."""
-
-    pipeline = [
-        {
-            "$match": {
-                "is_coproduction": True,
-                "production_countries": {"$type": "array"}
-            }
-        },
-        {
-            "$project": {
-                "country_count": {
-                    "$size": "$production_countries"
-                }
-            }
-        },
-        {
-            "$project": {
-                "category": {
-                    "$switch": {
-                        "branches": [
-                            {
-                                "case": {"$eq": ["$country_count", 2]},
-                                "then": "2 countries"
-                            },
-                            {
-                                "case": {"$eq": ["$country_count", 3]},
-                                "then": "3 countries"
-                            },
-                            {
-                                "case": {"$eq": ["$country_count", 4]},
-                                "then": "4 countries"
-                            }
-                        ],
-                        "default": "5+ countries"
-                    }
-                }
-            }
-        },
-        {
-            "$group": {
-                "_id": "$category",
-                "films_count": {"$sum": 1}
-            }
-        }
-    ]
-
-    results = list(collection.aggregate(pipeline))
-
-    df = pd.DataFrame(results)
-
-    if df.empty:
-        return pd.DataFrame(
-            columns=["category", "films_count", "share_percent"]
-        )
-
-    df = df.rename(columns={"_id": "category"})
-
-    # Define a logical order for categories
-    category_order = {
-        "2 countries": 1,
-        "3 countries": 2,
-        "4 countries": 3,
-        "5+ countries": 4
-    }
-
-    df["sort_order"] = df["category"].map(category_order)
-    df = df.sort_values("sort_order").drop(columns="sort_order")
-
-    total = df["films_count"].sum()
-
-    df["share_percent"] = (
-        df["films_count"] / total * 100
-    ).round(2)
-
-    return df
+    countries = (collection.filter(F.col('is_coproduction') == True)
+                 .withColumn('country_count', F.size('production_countries')))
+    grouped = (countries.withColumn('category', F.when(F.col('country_count') == 2, '2 countries')
+        .when(F.col('country_count') == 3, '3 countries')
+        .when(F.col('country_count') == 4, '4 countries').otherwise('5+ countries'))
+        .groupBy('category').agg(F.count('*').alias('films_count')))
+    from pyspark.sql.window import Window
+    return (grouped.withColumn('share_percent', F.round(F.col('films_count') /
+                F.sum('films_count').over(Window.partitionBy()) * 100, 2))
+            .orderBy('category').toPandas())
 
 
 def validate_results(statistics, country_count_df):
@@ -651,7 +351,7 @@ def main():
         raise SystemExit(1) from exc
     finally:
         if client is not None:
-            client.close()
+            client.stop()
 
 
 if __name__ == "__main__":
