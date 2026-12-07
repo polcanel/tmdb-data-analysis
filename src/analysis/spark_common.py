@@ -6,7 +6,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import (StructType, StructField, LongType, StringType,
                               BooleanType, ArrayType)
 
-CONNECTOR = 'org.mongodb.spark:mongo-spark-connector_2.12:10.7.0'
+CONNECTOR = 'org.mongodb.spark:mongo-spark-connector_2.13:11.2.0'
 
 
 def movie_schema():
