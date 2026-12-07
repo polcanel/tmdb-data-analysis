@@ -38,13 +38,12 @@ services:
     ports:
       - "8501:8501"
     environment:
-      - MONGODB_URI=mongodb://mongo:27017
+      MONGO_URI: mongodb://mongo:27017
     volumes:
-      - ./data:/app/data:ro
+      - ./reports:/app/reports
     depends_on:
-      - mongo
-    profiles:
-      - web
+      mongo:
+        condition: service_healthy
 
 volumes:
   mongo_data:
