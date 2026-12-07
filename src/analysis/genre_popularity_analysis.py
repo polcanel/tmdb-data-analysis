@@ -13,7 +13,8 @@ matplotlib.use("Agg")  # без GUI, чтобы работало в любом �
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from pymongo import MongoClient
+from pyspark.sql import functions as F
+from src.analysis.spark_common import read_movies
 
 try:
     from dotenv import load_dotenv
@@ -43,12 +44,7 @@ TABLES_DIR = ROOT / "reports" / "tables"
 # Загрузка данных
 # ---------------------------------------------------------------------------
 def get_collection():
-    if load_dotenv:
-        load_dotenv(ROOT / ".env")
-    uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-    client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-    client.admin.command("ping")
-    return client[DB_NAME][COLLECTION_NAME]
+    return read_movies(database=DB_NAME, collection=COLLECTION_NAME)
 
 
 def _genre_names(value):
@@ -64,43 +60,69 @@ def _genre_names(value):
     return list(dict.fromkeys(names))  # уникальные, порядок сохраняется
 
 
-def load_movies(collection) -> pd.DataFrame:
-    projection = {"_id": 0, GENRES_FIELD: 1, YEAR_FIELD: 1, DATE_FIELD: 1}
-    df = pd.DataFrame(list(collection.find({}, projection)))
-    if df.empty:
-        raise RuntimeError("Коллекция movies_clean пуста или не найдена.")
-
-    if YEAR_FIELD in df.columns:
-        year = pd.to_numeric(df[YEAR_FIELD], errors="coerce")
-    else:
-        year = pd.Series(np.nan, index=df.index)
-    if DATE_FIELD in df.columns:
-        year = year.fillna(pd.to_datetime(df[DATE_FIELD], errors="coerce").dt.year)
-
-    out = pd.DataFrame({"year": year, "genres": df[GENRES_FIELD].map(_genre_names)})
-    out = out.dropna(subset=["year"])
-    out["year"] = out["year"].astype(int)
-    return out
+def load_movies(collection):
+    # В MongoDB после очистки genres — массив объектов {id, name}.
+    names = F.array_distinct(F.filter(
+        F.transform(F.col(GENRES_FIELD), lambda g: F.trim(g['name'])),
+        lambda name: name.isNotNull() & (name != '')))
+    return (collection.withColumn('year', F.coalesce(F.col(YEAR_FIELD),
+                            F.year(F.to_date(F.col(DATE_FIELD)))).cast('long'))
+            .select('year', names.alias('genres')).filter(F.col('year').isNotNull()))
 
 
 # ---------------------------------------------------------------------------
 # Расчёты
 # ---------------------------------------------------------------------------
-def build_tables(movies: pd.DataFrame):
-    movies = movies[movies["genres"].map(len) > 0]
+def build_tables(movies):
+    from pyspark import StorageLevel
+    valid = movies.filter(F.size('genres') > 0)
+    totals = (valid.groupBy('year').agg(F.count('*').alias('total_films'))
+              .filter(F.col('total_films') >= MIN_FILMS_PER_YEAR))
+    counts_long = (valid.join(totals, 'year').select('year', 'total_films',
+                    F.explode('genres').alias('genre'))
+                   .groupBy('year', 'genre', 'total_films')
+                   .agg(F.count('*').alias('films_count')))
+    # Сетка год × жанр нужна для отсутствующих сочетаний (число фильмов = 0).
+    grid = totals.crossJoin(counts_long.select('genre').distinct())
+    yearly = (grid.join(counts_long.select('year', 'genre', 'films_count'),
+                        ['year', 'genre'], 'left')
+              .fillna({'films_count': 0})
+              .withColumn('share_pct', F.col('films_count') / F.col('total_films') * 100)
+              .persist(StorageLevel.DISK_ONLY))
+    try:
+        frame = yearly.orderBy('year', 'genre').toPandas()
+        if frame.empty:
+            raise RuntimeError('Нет годов с достаточным количеством фильмов с жанрами.')
+        # В Python поступают только агрегаты по годам и жанрам.
+        counts = frame.pivot(index='year', columns='genre', values='films_count').sort_index()
+        share = frame.pivot(index='year', columns='genre', values='share_pct').sort_index()
+        films_per_year = frame.groupby('year')['total_films'].first()
+        films_per_year.name = 'total_films'
+        counts.columns.name = share.columns.name = 'genre'
 
-    films_per_year = movies.groupby("year").size().rename("total_films")
-    valid_years = films_per_year[films_per_year >= MIN_FILMS_PER_YEAR].index
-    movies = movies[movies["year"].isin(valid_years)]
-    films_per_year = films_per_year.loc[valid_years]
+        decades = (yearly.withColumn('decade', F.col('year') - F.pmod('year', F.lit(10)))
+                    .groupBy('decade', 'genre').agg(
+                        F.sum('films_count').alias('count'), F.sum('total_films').alias('total'))
+                    .withColumn('share_pct', F.col('count') / F.col('total') * 100)
+                    .select('decade', 'genre', 'share_pct').orderBy('decade', 'genre').toPandas())
+        dec = decades.pivot(index='decade', columns='genre', values='share_pct').sort_index()
 
-    exploded = movies.explode("genres").rename(columns={"genres": "genre"})
-    counts = (
-        exploded.groupby(["year", "genre"]).size().unstack(fill_value=0).sort_index()
-    )
-    # доля фильмов года, имеющих данный жанр (фильм может иметь несколько жанров)
-    share = counts.div(films_per_year, axis=0) * 100
-    return counts, share, films_per_year
+        # Линейный тренд доли: ковариация(year, share) / дисперсия(year).
+        trend = (yearly.groupBy('genre').agg(
+                    F.avg('share_pct').alias('mean_share_pct'),
+                    F.min(F.struct('year', 'share_pct')).alias('first'),
+                    F.max(F.struct('year', 'share_pct')).alias('last'),
+                    F.covar_pop('year', 'share_pct').alias('cov'),
+                    F.var_pop('year').alias('variance'))
+                 .select('genre', 'mean_share_pct',
+                         F.col('first.share_pct').alias('first_year_share_pct'),
+                         F.col('last.share_pct').alias('last_year_share_pct'),
+                         F.when(F.col('variance') > 0, F.col('cov') / F.col('variance') * 10)
+                          .alias('trend_pp_per_decade'))
+                 .orderBy(F.desc_nulls_last('trend_pp_per_decade'), 'genre').toPandas())
+        return counts, share, films_per_year, dec, trend
+    finally:
+        yearly.unpersist()
 
 
 def decade_table(counts: pd.DataFrame, films_per_year: pd.Series) -> pd.DataFrame:
@@ -198,12 +220,12 @@ def main():
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
     TABLES_DIR.mkdir(parents=True, exist_ok=True)
 
-    movies = load_movies(get_collection())
-    print(f"Загружено фильмов с годом: {len(movies)}")
-
-    counts, share, films_per_year = build_tables(movies)
-    dec = decade_table(counts, films_per_year)
-    trends = trend_table(share)
+    spark, collection = get_collection()
+    try:
+        movies = load_movies(collection)
+        counts, share, films_per_year, dec, trends = build_tables(movies)
+    finally:
+        spark.stop()
     check_consistency(counts, share, films_per_year)
 
     counts.to_csv(TABLES_DIR / "genre_counts_by_year.csv")
