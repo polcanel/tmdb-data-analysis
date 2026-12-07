@@ -13,6 +13,27 @@ GENDER_GROUPS = {
     "Актёрский состав": "_cast",
     "Съёмочная группа": "_crew",
 }
+GENRE_CHARTS = (
+    ("Доля фильмов по жанрам и годам", "genre_share_by_year"),
+    ("Доля фильмов по жанрам и десятилетиям", "genre_share_by_decade_heatmap"),
+    ("Тренды популярности жанров", "genre_trends"),
+)
+GENRE_TABLES = (
+    ("Скачать число фильмов по годам", "genre_counts_by_year"),
+    ("Скачать доли по годам", "genre_share_by_year"),
+    ("Скачать доли по десятилетиям", "genre_share_by_decade"),
+    ("Скачать тренды жанров", "genre_trends"),
+)
+GENDER_REPRESENTATION_CHARTS = (
+    ("Доля женщин по профессиям и годам", "gender_share_by_year"),
+    ("Доля женщин по профессиям и десятилетиям", "gender_share_by_decade"),
+    ("Изменение доли женщин между десятилетиями", "gender_trend_by_decade"),
+)
+GENDER_REPRESENTATION_TABLES = (
+    ("Скачать доли по годам", "gender_share_by_year"),
+    ("Скачать доли по десятилетиям", "gender_share_by_decade"),
+    ("Скачать данные по профессиям", "gender_share_long"),
+)
 COPRODUCTION_REPORTS = (
     ("Копродукции по годам", "coproductions_by_year", "yearly_statistics"),
     ("Доля копродукций по годам", "coproduction_share_by_year", None),
@@ -44,6 +65,49 @@ def run_analysis(module, *arguments):
 def download_csv(path, label):
     if path.is_file():
         st.download_button(label, data=path.read_bytes(), file_name=path.name, mime="text/csv")
+
+
+def show_report_charts(rows):
+    available_rows = []
+    for row in rows:
+        available = []
+        for label, name in row:
+            path = REPORTS / "charts" / f"{name}.png"
+            if path.is_file():
+                available.append((path, label))
+        if available:
+            available_rows.append(available)
+
+    if not available_rows:
+        st.info("Графики пока не найдены. Нажмите «Рассчитать», чтобы построить их.")
+        return
+
+    for row in available_rows:
+        columns = st.columns(len(row)) if len(row) > 1 else [st]
+        for column, (path, label) in zip(columns, row):
+            column.image(str(path), caption=label, width="stretch")
+
+
+def show_genre_reports():
+    if st.button("Рассчитать популярность жанров", key="run_task_1", type="primary"):
+        run_analysis("src.analysis.genre_popularity_analysis")
+
+    st.caption(
+        "Популярность жанра — доля фильмов с этим жанром среди фильмов с указанными жанрами. "
+        "Один фильм может учитываться в нескольких жанрах, поэтому сумма долей может превышать 100%."
+    )
+    show_report_charts((GENRE_CHARTS[:1], GENRE_CHARTS[1:]))
+    for label, name in GENRE_TABLES:
+        download_csv(REPORTS / "tables" / f"{name}.csv", label)
+
+
+def show_gender_representation_reports():
+    if st.button("Рассчитать гендерный состав по профессиям", key="run_task_2", type="primary"):
+        run_analysis("src.analysis.gender_representation_analysis")
+
+    show_report_charts((chart,) for chart in GENDER_REPRESENTATION_CHARTS)
+    for label, name in GENDER_REPRESENTATION_TABLES:
+        download_csv(REPORTS / "tables" / f"{name}.csv", label)
 
 
 def show_gender_reports():
@@ -112,7 +176,16 @@ st.set_page_config(page_title="Аналитика TMDB", layout="wide")
 # Keep Streamlit's stop control and use the inline spinner during calculations.
 st.html("""<style>[data-testid="stStatusWidgetRunningIcon"] { display: none; }</style>""")
 st.title("Аналитика TMDB")
-gender_tab, coproduction_tab = st.tabs(["Задача 3 · Гендерный состав по странам", "Задача 5 · Копродукции"])
+genre_tab, representation_tab, gender_tab, coproduction_tab = st.tabs([
+    "Задача 1 · Популярность жанров",
+    "Задача 2 · Гендерный состав по профессиям",
+    "Задача 3 · Гендерный состав по странам",
+    "Задача 5 · Копродукции",
+])
+with genre_tab:
+    show_genre_reports()
+with representation_tab:
+    show_gender_representation_reports()
 with gender_tab:
     show_gender_reports()
 with coproduction_tab:
