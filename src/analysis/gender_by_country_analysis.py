@@ -7,7 +7,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 from dotenv import load_dotenv
-from pymongo import MongoClient
+from pyspark.sql import functions as F
+from src.analysis.spark_common import read_movies
 from pymongo.errors import PyMongoError
 
 
@@ -29,75 +30,49 @@ SCOPES = (
 )
 
 
+def _country_period(collection, year_filter):
+    years = year_filter['release_year']
+    return collection.filter(F.col('release_year').between(years['$gte'], years['$lte']) &
+                             (F.size('production_countries') > 0))
+
+
 def get_country_names(collection, year_filter):
-    pipeline = [
-        {"$match": year_filter},
-        {"$unwind": "$production_countries"},
-        {"$match": {"production_countries.name": {"$type": "string", "$ne": ""}}},
-        {"$group": {
-            "_id": "$production_countries.iso_3166_1",
-            "name": {"$min": "$production_countries.name"},
-        }},
-    ]
-    return {row["_id"]: row["name"] for row in collection.aggregate(pipeline)}
+    rows = (_country_period(collection, year_filter)
+            .select(F.explode('production_countries').alias('country'))
+            .filter(F.col('country.name').isNotNull() & (F.col('country.name') != ''))
+            .groupBy(F.col('country.iso_3166_1').alias('code'))
+            .agg(F.min('country.name').alias('name')).collect())
+    return {r['code']: r['name'] for r in rows}
 
 
 def get_gender_statistics(collection, year_filter, credit_groups, country_names):
-    pipeline = [
-        {"$match": year_filter},
-        {"$project": {
-            "countries": {"$setUnion": ["$production_countries.iso_3166_1", []]},
-            "participants": {"$concatArrays": [
-                {"$ifNull": [f"$credits.{group}", []]} for group in credit_groups
-            ]},
-        }},
-        {"$unwind": "$participants"},
-        {"$match": {"participants.id": {"$gt": 0}}},
-        # Count each person once per film, even if they have multiple credits.
-        {"$group": {
-            "_id": {"movie": "$_id", "person": "$participants.id"},
-            "countries": {"$first": "$countries"},
-            "genders": {"$addToSet": "$participants.gender"},
-        }},
-        {"$set": {"known_genders": {"$setIntersection": ["$genders", [1, 2, 3]]}}},
-        {"$unwind": "$countries"},
-        {"$group": {
-            "_id": {
-                "country": "$countries",
-                "gender": {"$cond": [
-                    {"$eq": [{"$size": "$known_genders"}, 1]},
-                    {"$arrayElemAt": ["$known_genders", 0]},
-                    0,
-                ]},
-            },
-            "participations": {"$sum": 1},
-        }},
-    ]
-
-    counts = {}
-    for row in collection.aggregate(pipeline, allowDiskUse=True):
-        country = row["_id"]["country"]
-        gender = row["_id"]["gender"]
-        counts.setdefault(country, {})[gender] = row["participations"]
-
+    df = _country_period(collection, year_filter)
+    empty = F.array().cast('array<struct<id:bigint,gender:bigint,job:string,order:bigint>>')
+    arrays = [F.coalesce(F.col('credits.' + g), empty) for g in credit_groups]
+    participants = arrays[0] if len(arrays) == 1 else F.concat(*arrays)
+    people = (df.select('_id', F.array_distinct('production_countries.iso_3166_1').alias('countries'),
+                        F.explode(participants).alias('person'))
+              .filter(F.col('person.id') > 0)
+              .groupBy('_id', 'person.id').agg(F.first('countries').alias('countries'),
+                         F.collect_set(F.when(F.col('person.gender').isin(1, 2, 3),
+                                              F.col('person.gender'))).alias('known'))
+              .withColumn('gender', F.when(F.size('known') == 1, F.element_at('known', 1)).otherwise(0))
+              .withColumn('country_code', F.explode('countries')))
+    grouped = people.groupBy('country_code').agg(*[
+        F.count(F.when(F.col('gender') == code, 1)).alias(column)
+        for code, (column, _, _) in GENDERS.items()])
     categories = [column for column, _, _ in GENDERS.values()]
-    frame = pd.DataFrame([
-        {
-            "country_code": country,
-            "country_name": country_names.get(country, country),
-            **{column: totals.get(code, 0) for code, (column, _, _) in GENDERS.items()},
-        }
-        for country, totals in counts.items()
-    ], columns=["country_code", "country_name", *categories])
-    frame["total_participations"] = frame[categories].sum(axis=1)
-    frame["known_participations"] = frame["total_participations"] - frame["unknown"]
-    for column in categories:
-        frame[f"{column}_percent"] = frame[column] / frame["total_participations"] * 100
-    known_total = frame["known_participations"].where(frame["known_participations"] > 0)
-    for column in categories[:-1]:
-        frame[f"{column}_known_percent"] = frame[column] / known_total * 100
-
-    return frame.sort_values(["women", "country_code"], ascending=[False, True])
+    grouped = grouped.withColumn('total_participations', sum(F.col(c) for c in categories))
+    grouped = grouped.withColumn('known_participations', F.col('total_participations') - F.col('unknown'))
+    for c in categories:
+        grouped = grouped.withColumn(c + '_percent', F.col(c) / F.col('total_participations') * 100)
+    for c in categories[:-1]:
+        grouped = grouped.withColumn(c + '_known_percent', F.when(F.col('known_participations') > 0,
+                                                F.col(c) / F.col('known_participations') * 100))
+    # В Python поступает только небольшая итоговая таблица по странам.
+    frame = grouped.orderBy(F.desc('women'), 'country_code').toPandas()
+    frame.insert(1, 'country_name', frame['country_code'].map(lambda c: country_names.get(c, c)))
+    return frame
 
 
 def save_gender_chart(frame, scope_label, period, path, *, known_only):
@@ -155,16 +130,15 @@ def main():
     }
     load_dotenv(PROJECT_ROOT / ".env")
     mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+    spark, collection = read_movies(mongo_uri)
     try:
-        with MongoClient(mongo_uri, serverSelectionTimeoutMS=5000) as client:
-            collection = client["tmdb_coursework"]["movies_clean"]
-            country_names = get_country_names(collection, year_filter)
-            reports = [
-                (suffix, label, get_gender_statistics(collection, year_filter, groups, country_names))
-                for suffix, label, groups in SCOPES
-            ]
-    except PyMongoError as exc:
-        raise SystemExit(f"MongoDB error: {exc}") from exc
+        country_names = get_country_names(collection, year_filter)
+        reports = [
+            (suffix, label, get_gender_statistics(collection, year_filter, groups, country_names))
+            for suffix, label, groups in SCOPES
+        ]
+    finally:
+        spark.stop()
 
     if all(frame.empty for _, _, frame in reports):
         raise SystemExit("No films with production countries and participants in this period.")
