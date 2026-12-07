@@ -14,8 +14,8 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
-from pymongo import MongoClient
-from pymongo.collection import Collection
+from pyspark.sql import functions as F
+from src.analysis.spark_common import read_movies
 
 DEFAULT_MONGO_URI = os.environ.get("MONGO_URI", "mongodb://localhost:27017")
 DEFAULT_DB_NAME = os.environ.get("MONGO_DB", "tmdb_coursework")
@@ -71,9 +71,8 @@ def wilson_ci(successes: int, trials: int, z: float = 1.96) -> Tuple[float, floa
 
 
 
-def connect(uri: str, db: str, collection: str) -> Collection:
-    client = MongoClient(uri)
-    return client[db][collection]
+def connect(uri, db, collection):
+    return read_movies(uri, db, collection)
 
 def _extract_year(df: pd.DataFrame) -> pd.Series:
     year = pd.Series([np.nan] * len(df), index=df.index, dtype=float)
@@ -84,22 +83,11 @@ def _extract_year(df: pd.DataFrame) -> pd.Series:
         year = year.fillna(parsed.dt.year)
     return year
 
-def load_movies(collection: Collection) -> pd.DataFrame:
-    projection = {
-        "_id": 0, YEAR_FIELD: 1, DATE_FIELD: 1,
-        CAST_FIELD: 1, CREW_FIELD: 1, CREDITS_FIELD: 1,
-    }
-    docs = list(collection.find({}, projection))
-    if not docs:
-        raise RuntimeError(f"Collection '{collection.full_name}' is empty.")
-
-    df = pd.DataFrame(docs)
-    df["year"] = _extract_year(df)
-    df = df.dropna(subset=["year"])
-    df = df[df["year"] >= MIN_YEAR].copy()
-    df["year"] = df["year"].astype(int)
-    log.info("Loaded %d movies with valid year >= %d.", len(df), MIN_YEAR)
-    return df
+def load_movies(collection):
+    movies = (collection.withColumn('year', F.coalesce(F.col(YEAR_FIELD),
+                     F.substring(F.col(DATE_FIELD), 1, 4).cast('long')))
+              .filter(F.col('year') >= MIN_YEAR))
+    return movies
 
 def _iter_people(movie: dict) -> Iterator[Tuple[str, dict]]:
     cast = movie.get(CAST_FIELD)
@@ -116,91 +104,49 @@ def _iter_people(movie: dict) -> Iterator[Tuple[str, dict]]:
         if isinstance(person, dict):
             yield "crew", person
 
-def extract_people_records(movies: pd.DataFrame) -> pd.DataFrame:
-    rows: List[dict] = []
-
-    for row in movies.itertuples(index=False, name=None):
-        movie = dict(zip(movies.columns, row))
-        year = movie.get("year")
-        if year is None or pd.isna(year):
+def extract_people_records(movies):
+    from functools import reduce
+    cast = F.coalesce(F.col('cast'), F.col('credits.cast'))
+    crew = F.coalesce(F.col('crew'), F.col('credits.crew'))
+    actors = (movies.select('_id', 'year', F.posexplode(cast).alias('position', 'person'))
+              .filter(F.col('person.order').isNull() | (F.col('person.order') <= CAST_LIMIT))
+              .select('_id', 'year', F.lit('Actors').alias('profession'),
+                      F.col('person.id').alias('pid'), F.col('person.gender').alias('gender'), 'position'))
+    frames = [actors]
+    workers = movies.select('_id', 'year', F.posexplode(crew).alias('position', 'person'))
+    for profession, cfg in PROFESSIONS.items():
+        if cfg['source'] != 'crew':
             continue
-        year = int(year)
-
-        seen: set = set()
-        for source, person in _iter_people(movie):
-            pid = person.get(PERSON_ID_FIELD)
-            gender = person.get(GENDER_FIELD)
-
-            if source == "cast":
-
-                order = person.get(ORDER_FIELD)
-                if isinstance(order, int) and order > CAST_LIMIT:
-                    continue
-                
-                key = (pid, "Actors")
-                if key in seen: continue
-                seen.add(key)
-                rows.append({"year": year, "profession": "Actors", "gender": gender})
-                continue
-
-            job = person.get(JOB_FIELD)
-            for prof, cfg in PROFESSIONS.items():
-                if cfg["source"] != "crew": continue
-                jobs = cfg.get("jobs")
-                if jobs is not None and job not in jobs: continue
-                key = (pid, prof)
-                if key in seen: continue
-                seen.add(key)
-                rows.append({"year": year, "profession": prof, "gender": gender})
-
-    people = pd.DataFrame(rows, columns=["year", "profession", "gender"])
-    log.info("Extracted %d (movie, person, profession) records.", len(people))
-    return people
+        frames.append(workers.filter(F.col('person.job').isin(sorted(cfg['jobs'])))
+            .select('_id', 'year', F.lit(profession).alias('profession'),
+                    F.col('person.id').alias('pid'), F.col('person.gender').alias('gender'), 'position'))
+    from pyspark.sql.window import Window
+    people = reduce(lambda a, b: a.unionByName(b), frames)
+    window = Window.partitionBy('_id', 'pid', 'profession').orderBy('position')
+    return (people.withColumn('_rn', F.row_number().over(window))
+            .filter(F.col('_rn') == 1).drop('_rn', 'position'))
 
 
 
-def build_gender_tables(people: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-    if people.empty:
-        raise RuntimeError("No people records extracted.")
-
-    df = people.copy()
-    df["gender"] = pd.to_numeric(df["gender"], errors="coerce")
-    df["gender_known"] = df["gender"].isin(KNOWN_GENDERS)
-    df["is_target"] = df["gender"] == TARGET_GENDER
-
-    known = df[df["gender_known"]]
-    
-    total = known.groupby(["year", "profession"]).size().rename("total_known").reset_index()
-    target = known[known["is_target"]].groupby(["year", "profession"]).size().rename("target").reset_index()
-    
-    merged = total.merge(target, on=["year", "profession"], how="left").fillna({"target": 0})
-    merged["target"] = merged["target"].astype(int)
-    merged["share_pct"] = merged["target"] / merged["total_known"] * 100.0
-
-    merged = merged[merged["total_known"] >= MIN_PEOPLE_PER_YEAR].copy()
-
-    merged[["ci_lower", "ci_upper"]] = merged.apply(
-        lambda r: pd.Series(wilson_ci(int(r["target"]), int(r["total_known"]))), 
-        axis=1
-    )
-
-    counts = merged.pivot(index="year", columns="profession", values="total_known").reindex(columns=PROFESSION_ORDER)
-    shares = merged.pivot(index="year", columns="profession", values="share_pct").reindex(columns=PROFESSION_ORDER)
-    ci_lower = merged.pivot(index="year", columns="profession", values="ci_lower").reindex(columns=PROFESSION_ORDER)
-    ci_upper = merged.pivot(index="year", columns="profession", values="ci_upper").reindex(columns=PROFESSION_ORDER)
-
-    if not shares.empty:
-        full_years = pd.RangeIndex(int(shares.index.min()), int(shares.index.max()) + 1, name="year")
-        shares = shares.reindex(full_years)
-        counts = counts.reindex(full_years)
-        ci_lower = ci_lower.reindex(full_years)
-        ci_upper = ci_upper.reindex(full_years)
-
-    return {
-        "share": shares, "counts": counts, 
-        "ci_lower": ci_lower, "ci_upper": ci_upper, 
-        "long": merged
-    }
+def build_gender_tables(people):
+    known = people.filter(F.col('gender').isin(sorted(KNOWN_GENDERS)))
+    merged = (known.groupBy('year', 'profession').agg(
+                F.count('*').alias('total_known'),
+                F.count(F.when(F.col('gender') == TARGET_GENDER, 1)).alias('target'))
+              .filter(F.col('total_known') >= MIN_PEOPLE_PER_YEAR)
+              .withColumn('share_pct', F.col('target') / F.col('total_known') * 100)
+              .orderBy('year', 'profession').toPandas())
+    if merged.empty:
+        raise RuntimeError('No people records extracted or sufficient yearly groups.')
+    merged[['ci_lower', 'ci_upper']] = merged.apply(
+        lambda r: pd.Series(wilson_ci(int(r['target']), int(r['total_known']))), axis=1)
+    counts = merged.pivot(index='year', columns='profession', values='total_known').reindex(columns=PROFESSION_ORDER)
+    shares = merged.pivot(index='year', columns='profession', values='share_pct').reindex(columns=PROFESSION_ORDER)
+    ci_lower = merged.pivot(index='year', columns='profession', values='ci_lower').reindex(columns=PROFESSION_ORDER)
+    ci_upper = merged.pivot(index='year', columns='profession', values='ci_upper').reindex(columns=PROFESSION_ORDER)
+    full_years = pd.RangeIndex(int(shares.index.min()), int(shares.index.max()) + 1, name='year')
+    return {'share': shares.reindex(full_years), 'counts': counts.reindex(full_years),
+            'ci_lower': ci_lower.reindex(full_years), 'ci_upper': ci_upper.reindex(full_years), 'long': merged}
 
 def smooth(df: pd.DataFrame, window: int = SMOOTH_WINDOW) -> pd.DataFrame:
     if df.empty or window <= 1: return df
@@ -378,10 +324,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
     TABLES_DIR.mkdir(parents=True, exist_ok=True)
 
-    collection = connect(args.mongo_uri, args.db, args.collection)
-    movies = load_movies(collection)
-    people = extract_people_records(movies)
-    tables = build_gender_tables(people)
+    spark, collection = connect(args.mongo_uri, args.db, args.collection)
+    try:
+        movies = load_movies(collection)
+        people = extract_people_records(movies)
+        tables = build_gender_tables(people)
+    finally:
+        spark.stop()
 
     shares = tables["share"]
     smoothed = smooth(shares, args.smooth)
