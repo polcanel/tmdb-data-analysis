@@ -6,7 +6,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import (StructType, StructField, LongType, StringType,
                               BooleanType, ArrayType)
 
-CONNECTOR = 'org.mongodb.spark:mongo-spark-connector_2.13:11.2.0'
+CONNECTOR = 'org.mongodb.spark:mongo-spark-connector_2.12:10.7.0'
 
 
 def movie_schema():
@@ -17,6 +17,8 @@ def movie_schema():
     country = struct([('iso_3166_1', StringType()), ('name', StringType())])
     return struct([('_id', LongType()), ('id', LongType()),
                    ('release_year', LongType()), ('release_date', StringType()),
+                   ('title', StringType()), ('original_language', StringType()),
+                   ('budget', LongType()), ('revenue', LongType()), ('runtime', LongType()),
                    ('is_coproduction', BooleanType()),
                    ('production_countries', ArrayType(country)),
                    ('genres', ArrayType(struct([('id', LongType()), ('name', StringType())]))),
