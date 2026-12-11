@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import argparse
 import logging
-import math
 import os
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import matplotlib
-
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
@@ -30,10 +28,6 @@ DATE_FIELD = "release_date"
 CAST_FIELD = "cast"
 CREW_FIELD = "crew"
 CREDITS_FIELD = "credits"
-PERSON_ID_FIELD = "id"
-GENDER_FIELD = "gender"
-JOB_FIELD = "job"
-ORDER_FIELD = "order"
 
 GENDER_FEMALE = 1
 GENDER_MALE = 2
@@ -43,45 +37,52 @@ KNOWN_GENDERS = {GENDER_FEMALE, GENDER_MALE, GENDER_NON_BINARY}
 PROFESSIONS: Dict[str, Dict[str, object]] = {
     "Actors": {"source": "cast"},
     "Directors": {"source": "crew", "jobs": {"Director"}},
-    "Screenwriters": {"source": "crew", "jobs": {"Screenplay", "Writer", "Story"}},
-    "Producers": {"source": "crew", "jobs": {"Producer"}},
+    "Editors": {"source": "crew", "jobs": {"Editor"}},
+    "Makeup Artists": {"source": "crew", "jobs": {"Makeup Artist", "Key Makeup Artist"}},
+    "Costume Design": {"source": "crew", "jobs": {"Costume Design"}},
 }
 PROFESSION_ORDER = list(PROFESSIONS.keys())
 
 MIN_YEAR = 1950
 MIN_PEOPLE_PER_YEAR = 30
-SMOOTH_WINDOW = 3
+SMOOTH_WINDOW = 5
 TARGET_GENDER = GENDER_FEMALE
-TARGET_LABEL = "women"
+TARGET_LABEL = "Women"
 CAST_LIMIT = 10
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
+plt.rcParams.update({
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Helvetica", "Arial", "DejaVu Sans"],
+    "font.size": 16,                
+    "axes.titlesize": 26,          
+    "axes.labelsize": 22,       
+    "xtick.labelsize": 20,        
+    "ytick.labelsize":25,       
+    "legend.fontsize": 25,     
+    "axes.edgecolor": "#cccccc",
+    "axes.linewidth": 1.5,
+    "axes.grid": True,
+    "grid.color": "#e0e0e0",
+    "grid.linestyle": "--",
+    "grid.linewidth": 1.5,
+    "figure.facecolor": "#fcfcfc",
+    "axes.facecolor": "#fcfcfc",
+})
 
-def wilson_ci(successes: int, trials: int, z: float = 1.96) -> Tuple[float, float]:
-    """Calculate Wilson score interval for binomial proportion."""
-    if trials == 0:
-        return 0.0, 0.0
-    p = successes / trials
-    denominator = 1 + z**2 / trials
-    center = (p + z**2 / (2 * trials)) / denominator
-    margin = z * math.sqrt((p * (1 - p) + z**2 / (4 * trials)) / trials) / denominator
-    return max(0.0, center - margin) * 100, min(100.0, center + margin) * 100
-
+COLORS = {
+    "Actors": "#3498db",         
+    "Directors": "#e74c3c",      
+    "Editors": "#9b59b6",        
+    "Makeup Artists": "#f1c40f", 
+    "Costume Design": "#1abc9c"  
+}
 
 
 def connect(uri, db, collection):
     return read_movies(uri, db, collection)
-
-def _extract_year(df: pd.DataFrame) -> pd.Series:
-    year = pd.Series([np.nan] * len(df), index=df.index, dtype=float)
-    if YEAR_FIELD in df.columns:
-        year = pd.to_numeric(df[YEAR_FIELD], errors="coerce")
-    if DATE_FIELD in df.columns:
-        parsed = pd.to_datetime(df[DATE_FIELD], errors="coerce", utc=True)
-        year = year.fillna(parsed.dt.year)
-    return year
 
 def load_movies(collection):
     movies = (collection.withColumn('year', F.coalesce(F.col(YEAR_FIELD),
@@ -89,43 +90,31 @@ def load_movies(collection):
               .filter(F.col('year') >= MIN_YEAR))
     return movies
 
-def _iter_people(movie: dict) -> Iterator[Tuple[str, dict]]:
-    cast = movie.get(CAST_FIELD)
-    crew = movie.get(CREW_FIELD)
-    credits = movie.get(CREDITS_FIELD)
-    if isinstance(credits, dict):
-        cast = cast if cast is not None else credits.get("cast")
-        crew = crew if crew is not None else credits.get("crew")
-
-    for person in cast or []:
-        if isinstance(person, dict):
-            yield "cast", person
-    for person in crew or []:
-        if isinstance(person, dict):
-            yield "crew", person
-
 def extract_people_records(movies):
     from functools import reduce
     cast = F.coalesce(F.col('cast'), F.col('credits.cast'))
     crew = F.coalesce(F.col('crew'), F.col('credits.crew'))
+    
     actors = (movies.select('_id', 'year', F.posexplode(cast).alias('position', 'person'))
               .filter(F.col('person.order').isNull() | (F.col('person.order') <= CAST_LIMIT))
               .select('_id', 'year', F.lit('Actors').alias('profession'),
                       F.col('person.id').alias('pid'), F.col('person.gender').alias('gender'), 'position'))
     frames = [actors]
     workers = movies.select('_id', 'year', F.posexplode(crew).alias('position', 'person'))
+    
     for profession, cfg in PROFESSIONS.items():
         if cfg['source'] != 'crew':
             continue
         frames.append(workers.filter(F.col('person.job').isin(sorted(cfg['jobs'])))
             .select('_id', 'year', F.lit(profession).alias('profession'),
                     F.col('person.id').alias('pid'), F.col('person.gender').alias('gender'), 'position'))
+    
     from pyspark.sql.window import Window
     people = reduce(lambda a, b: a.unionByName(b), frames)
     window = Window.partitionBy('_id', 'pid', 'profession').orderBy('position')
+    
     return (people.withColumn('_rn', F.row_number().over(window))
             .filter(F.col('_rn') == 1).drop('_rn', 'position'))
-
 
 
 def build_gender_tables(people):
@@ -136,17 +125,15 @@ def build_gender_tables(people):
               .filter(F.col('total_known') >= MIN_PEOPLE_PER_YEAR)
               .withColumn('share_pct', F.col('target') / F.col('total_known') * 100)
               .orderBy('year', 'profession').toPandas())
+    
     if merged.empty:
         raise RuntimeError('No people records extracted or sufficient yearly groups.')
-    merged[['ci_lower', 'ci_upper']] = merged.apply(
-        lambda r: pd.Series(wilson_ci(int(r['target']), int(r['total_known']))), axis=1)
+        
     counts = merged.pivot(index='year', columns='profession', values='total_known').reindex(columns=PROFESSION_ORDER)
     shares = merged.pivot(index='year', columns='profession', values='share_pct').reindex(columns=PROFESSION_ORDER)
-    ci_lower = merged.pivot(index='year', columns='profession', values='ci_lower').reindex(columns=PROFESSION_ORDER)
-    ci_upper = merged.pivot(index='year', columns='profession', values='ci_upper').reindex(columns=PROFESSION_ORDER)
+    
     full_years = pd.RangeIndex(int(shares.index.min()), int(shares.index.max()) + 1, name='year')
-    return {'share': shares.reindex(full_years), 'counts': counts.reindex(full_years),
-            'ci_lower': ci_lower.reindex(full_years), 'ci_upper': ci_upper.reindex(full_years), 'long': merged}
+    return {'share': shares.reindex(full_years), 'counts': counts.reindex(full_years), 'long': merged}
 
 def smooth(df: pd.DataFrame, window: int = SMOOTH_WINDOW) -> pd.DataFrame:
     if df.empty or window <= 1: return df
@@ -159,66 +146,36 @@ def decade_table(shares: pd.DataFrame) -> pd.DataFrame:
     return d.groupby(level=0).mean().round(3)
 
 
-def plot_share_by_year(shares, smoothed, ci_lower, ci_upper, path):
-    if shares.empty: return
-    fig, ax = plt.subplots(figsize=(14, 7))
-    colors = plt.cm.tab10.colors
-    
-    for i, col in enumerate(shares.columns):
-        if shares[col].dropna().empty: continue
-        color = colors[i % len(colors)]
-        
-        ax.fill_between(
-            shares.index, ci_lower[col], ci_upper[col],
-            color=color, alpha=0.15, linewidth=0, label=f"{col} (95% CI)"
-        )
-        ax.plot(smoothed.index, smoothed[col], linewidth=3, color=color, label=col)
 
-    ax.axhline(50, color="gray", linestyle="--", linewidth=1.5, label="Parity (50%)")
-    ax.set_xlabel("Year", fontweight="bold", labelpad=10)
-    ax.set_ylabel(f"Share of {TARGET_LABEL} (%)", fontweight="bold", labelpad=10)
-    ax.set_title(f"Gender Representation by Profession (Top-Billed)\nShaded areas represent 95% confidence intervals", pad=15)
+def plot_share_by_year(shares, smoothed, path):
+    if shares.empty: return
+    fig, ax = plt.subplots(figsize=(18, 10))
+    
+    for col in shares.columns:
+        if shares[col].dropna().empty: continue
+        color = COLORS.get(col, "#333333")
+        
+        ax.plot(smoothed.index, smoothed[col], linewidth=5, color=color, 
+                label=col, alpha=0.85, solid_capstyle="round")
+        ax.plot(shares.index, shares[col], linewidth=1.5, color=color, alpha=0.2)
+
+    ax.axhline(50, color="#999999", linestyle="--", linewidth=2.5, alpha=0.7, zorder=0)
+    ax.text(shares.index.max() - 2, 53, "Parity (50%)", color="#777777", 
+            fontsize=18, fontweight="bold", ha="right")
+
+    ax.set_xlabel("Year", fontweight="bold", labelpad=20, color="#333333")
+    ax.set_ylabel(f"Share of {TARGET_LABEL} (%)", fontweight="bold", labelpad=20, color="#333333")
+    ax.set_title(f"Gender Representation in Film Industry", 
+                 pad=30, fontweight="bold", color="#111111")
+    
     ax.yaxis.set_major_formatter(mtick.PercentFormatter())
-    ax.grid(axis="y", alpha=0.4, linestyle="--")
+    ax.set_ylim(0, 100)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.legend(frameon=True, facecolor="white", framealpha=0.9, loc="upper left", bbox_to_anchor=(1, 1))
+    ax.spines['left'].set_color('#cccccc')
+    ax.spines['bottom'].set_color('#cccccc')
     
-    fig.tight_layout()
-    fig.savefig(path, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-    log.info("Saved %s", path)
-
-def plot_decade_heatmap(shares: pd.DataFrame, path: Path) -> None:
-    dec = decade_table(shares)
-    if dec.empty: return
-        
-    dec_t = dec.T 
-    fig, ax = plt.subplots(figsize=(12, 5))
-    im = ax.imshow(dec_t.values, aspect="auto", cmap="YlGnBu")
-    
-    ax.set_xticks(np.arange(len(dec_t.columns)))
-    ax.set_xticklabels([f"{int(c)}s" for c in dec_t.columns], fontsize=11)
-    ax.set_yticks(np.arange(len(dec_t.index)))
-    ax.set_yticklabels(dec_t.index, fontsize=11)
-    
-    ax.set_xticks(np.arange(len(dec_t.columns)+1)-.5, minor=True)
-    ax.set_yticks(np.arange(len(dec_t.index)+1)-.5, minor=True)
-    ax.grid(which="minor", color="white", linestyle='-', linewidth=3)
-    ax.tick_params(which="minor", bottom=False, left=False)
-    
-    ax.set_title(f"Mean share of {TARGET_LABEL} by profession and decade (%)", pad=15, fontweight="bold")
-    
-    norm = im.norm(dec_t.values)
-    for i in range(dec_t.shape[0]):
-        for j in range(dec_t.shape[1]):
-            val = dec_t.values[i, j]
-            if pd.isna(val): continue
-            text_color = "white" if norm[i, j] > 0.6 else "black"
-            ax.text(j, i, f"{val:.1f}%", ha="center", va="center", fontsize=11, color=text_color, fontweight="bold")
-            
-    cbar = fig.colorbar(im, ax=ax, pad=0.02)
-    cbar.ax.yaxis.set_major_formatter(mtick.PercentFormatter())
+    ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(0.02, 0.98))
     
     fig.tight_layout()
     fig.savefig(path, dpi=200, bbox_inches="tight")
@@ -230,27 +187,36 @@ def plot_trends(shares: pd.DataFrame, path: Path) -> None:
     if len(dec) < 2: return
     deltas = dec.diff().iloc[1:]
 
-    fig, ax = plt.subplots(figsize=(14, 7))
+    fig, ax = plt.subplots(figsize=(18, 10))
     x = np.arange(len(deltas.columns))
     width = 0.8 / len(deltas.index)
-    colors = plt.cm.viridis(np.linspace(0, 0.9, len(deltas.index)))
+    
+    cmap = plt.get_cmap("viridis")
+    colors = [cmap(i / len(deltas.index)) for i in range(len(deltas.index))]
 
     for i, (decade, row) in enumerate(deltas.iterrows()):
         bars = ax.bar(
-            x + i * width - 0.4 + width/2, row.values, width=width,
-            label=f"{int(decade)}s", color=colors[i], edgecolor="black", linewidth=0.5
+            x + i * width - 0.4 + width/2, row.values, width=width*0.9,
+            label=f"{int(decade)}s", color=colors[i], 
+            edgecolor="#ffffff", linewidth=1.5, alpha=0.9
         )
-        ax.bar_label(bars, fmt='%+.1f', padding=3, fontsize=8, rotation=90)
+        ax.bar_label(bars, fmt='%+.1f', padding=4, fontsize=15, rotation=90, color="#111111")
 
     ax.set_xticks(x)
-    ax.set_xticklabels(deltas.columns, fontsize=11, fontweight="bold")
-    ax.set_ylabel("Change in share (percentage points)", fontweight="bold", labelpad=10)
-    ax.set_title(f"Decade-over-decade change in {TARGET_LABEL} share", pad=15)
-    ax.axhline(0, color="black", linewidth=1.2)
-    ax.grid(axis="y", alpha=0.3, linestyle="--")
+    ax.set_xticklabels(deltas.columns, fontweight="bold", color="#333333")
+    ax.set_ylabel("Change in share (percentage points)", fontweight="bold", color="#333333", labelpad=20)
+    ax.set_title(f"Decade-over-decade change in {TARGET_LABEL} share", 
+                 pad=30, fontweight="bold", color="#111111")
+    
+    ax.axhline(0, color="#333333", linewidth=2)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.legend(title="Decade", ncol=len(deltas.index), frameon=True, loc="upper left")
+    ax.spines['left'].set_color('#cccccc')
+    ax.spines['bottom'].set_color('#cccccc')
+    
+    ax.legend(title="Decade", frameon=False, 
+              loc="center left", bbox_to_anchor=(1.02, 0.5), 
+              title_fontsize=30)
     
     fig.tight_layout()
     fig.savefig(path, dpi=200, bbox_inches="tight")
@@ -258,30 +224,25 @@ def plot_trends(shares: pd.DataFrame, path: Path) -> None:
     log.info("Saved %s", path)
 
 
+
 def _df_to_markdown(df: pd.DataFrame) -> str:
-    """Convert DataFrame to Markdown table without external dependencies."""
     cols = [str(c) for c in df.columns]
     header = "| " + " | ".join(cols) + " |"
     separator = "|" + "|".join(["---"] * len(cols)) + "|"
-
     lines = [header, separator]
     for idx, row in df.iterrows():
         vals = [f"**{idx}**"]
         for v in row.values:
-            if pd.isna(v):
-                vals.append("—")
-            elif isinstance(v, float):
-                vals.append(f"{v:.1f}")
-            else:
-                vals.append(str(v))
+            if pd.isna(v): vals.append("—")
+            elif isinstance(v, float): vals.append(f"{v:.1f}")
+            else: vals.append(str(v))
         lines.append("| " + " | ".join(vals) + " |")
     return "\n".join(lines)
 
 
 def generate_markdown_report(tables: Dict[str, pd.DataFrame], path: Path) -> None:
     shares = tables["share"]
-    if shares.empty:
-        return
+    if shares.empty: return
 
     first = shares.dropna(how="all").iloc[0]
     last = shares.dropna(how="all").iloc[-1]
@@ -297,9 +258,7 @@ def generate_markdown_report(tables: Dict[str, pd.DataFrame], path: Path) -> Non
     for col in shares.columns:
         try:
             delta = float(last[col] - first[col])
-            lines.append(
-                f"- **{col}**: {first[col]:.1f}% → {last[col]:.1f}% (Δ {delta:+.1f} p.p.)"
-            )
+            lines.append(f"- **{col}**: {first[col]:.1f}% → {last[col]:.1f}% (Δ {delta:+.1f} p.p.)")
         except (TypeError, ValueError):
             continue
 
@@ -339,8 +298,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     tables["long"].to_csv(TABLES_DIR / "gender_share_long.csv", index=False)
     decade_table(shares).to_csv(TABLES_DIR / "gender_share_by_decade.csv")
     
-    plot_share_by_year(shares, smoothed, tables["ci_lower"], tables["ci_upper"], CHARTS_DIR / "gender_share_by_year.png")
-    plot_decade_heatmap(shares, CHARTS_DIR / "gender_share_by_decade.png")
+    plot_share_by_year(shares, smoothed, CHARTS_DIR / "gender_share_by_year.png")
     plot_trends(shares, CHARTS_DIR / "gender_trend_by_decade.png")
     
     generate_markdown_report(tables, PROJECT_ROOT / "reports" / "gender_analysis_summary.md")
@@ -350,7 +308,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         for col in shares.columns:
             delta = float(shares.dropna(how="all")[col].iloc[-1] - shares.dropna(how="all")[col].iloc[0])
             if np.isfinite(delta):
-                log.info("  %-14s %5.1f%% → %5.1f%%  (Δ%+.1f p.p.)", col, shares.dropna(how="all")[col].iloc[0], shares.dropna(how="all")[col].iloc[-1], delta)
+                log.info("  %-14s %5.1f%% → %5.1f%%  (Δ%+.1f p.p.)", col, 
+                         shares.dropna(how="all")[col].iloc[0], 
+                         shares.dropna(how="all")[col].iloc[-1], delta)
 
 if __name__ == "__main__":
     main()
