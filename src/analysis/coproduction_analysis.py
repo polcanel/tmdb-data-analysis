@@ -67,7 +67,7 @@ def _country_pairs(collection):
                     F.col('b.name').alias('name_b')))
 
 
-def get_top_country_pairs(collection, limit=20):
+def get_top_country_pairs(collection, limit=10):
     return (_country_pairs(collection)
             .groupBy('country_a', 'name_a', 'country_b', 'name_b')
             .agg(F.count('*').alias('films_count'))
@@ -156,17 +156,17 @@ def create_yearly_charts(df):
 
     # Chart 1: Number of co-productions per year
     plt.figure(figsize=(14, 6))
-
+    
     plt.plot(
         df["year"],
         df["coproductions"],
         linewidth=2,
-        label="International co-productions"
+        label="Международные копродукции"
     )
 
-    plt.title("International Co-productions by Year")
-    plt.xlabel("Release year")
-    plt.ylabel("Number of films")
+    plt.title("Международные копродукции по годам")
+    plt.xlabel("Год выпуска")
+    plt.ylabel("Количество копродукций")
     plt.grid(alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -182,12 +182,12 @@ def create_yearly_charts(df):
         df["year"],
         df["coproduction_share"],
         linewidth=2,
-        label="Co-production share"
+        label="Доля копродукций"
     )
 
-    plt.title("Share of International Co-productions by Year")
-    plt.xlabel("Release year")
-    plt.ylabel("Share of co-productions (%)")
+    plt.title("Доля международных копродукций по годам")
+    plt.xlabel("Год выпуска")
+    plt.ylabel("Доля копродукций (%)")
     plt.grid(alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -224,9 +224,9 @@ def create_top_pairs_chart(df):
         chart_df["films_count"]
     )
 
-    plt.title("Top International Co-production Country Pairs")
-    plt.xlabel("Number of films")
-    plt.ylabel("Country pair")
+    plt.title("Популярные пары стран в международных копродукциях")
+    plt.xlabel("Количество копродукций")
+    plt.ylabel("Пара стран-производителей")
     plt.grid(axis="x", alpha=0.3)
     plt.tight_layout()
 
@@ -235,7 +235,6 @@ def create_top_pairs_chart(df):
     plt.close()
 
     print(f"Country pairs chart saved to: {chart_path}")
-
 
 
 def create_country_count_chart(df):
@@ -252,12 +251,14 @@ def create_country_count_chart(df):
         df["films_count"]
     )
 
-    plt.title("Co-productions by Number of Countries")
-    plt.xlabel("Number of production countries")
-    plt.ylabel("Number of films")
+    plt.title("Количество копродукций по числу стран-производителей")
+    plt.xlabel("Число стран-производителей")
+    plt.ylabel("Количество копродукций")
     plt.grid(axis="y", alpha=0.3)
 
-    # Display values above bars
+    max_height = df["films_count"].max()
+    plt.ylim(0, max_height * 1.18)
+
     for bar, percentage in zip(bars, df["share_percent"]):
         height = bar.get_height()
 
@@ -290,6 +291,14 @@ def main():
         client, collection = get_collection()
 
         print("\n=== INTERNATIONAL CO-PRODUCTION ANALYSIS ===")
+        plt.rcParams.update({
+    'font.size': 16,
+    'axes.titlesize': 16,
+    'axes.labelsize': 16,
+    'xtick.labelsize': 16,
+    'ytick.labelsize': 16,
+    'legend.fontsize': 16,
+})
 
         statistics = get_general_statistics(collection)
 
